@@ -173,28 +173,21 @@ pub fn get_metadata<P: AsRef<Path>>(
         let h = handle_from_path_limited(path).ok()?;
         let info = information(&h).ok()?;
 
-        if use_apparent_size {
-            use filesize::PathExt;
-            Some((
-                path.size_on_disk().ok()?,
-                Some((info.file_index(), info.volume_serial_number())),
-                (
-                    filetime_to_unix_seconds(info.last_write_time().unwrap()),
-                    filetime_to_unix_seconds(info.last_access_time().unwrap()),
-                    filetime_to_unix_seconds(info.creation_time().unwrap()),
-                ),
-            ))
+        let size = if use_apparent_size {
+            info.file_size()
         } else {
-            Some((
-                info.file_size(),
-                Some((info.file_index(), info.volume_serial_number())),
-                (
-                    filetime_to_unix_seconds(info.last_write_time().unwrap()),
-                    filetime_to_unix_seconds(info.last_access_time().unwrap()),
-                    filetime_to_unix_seconds(info.creation_time().unwrap()),
-                ),
-            ))
-        }
+            use filesize::PathExt;
+            path.size_on_disk().ok()?
+        };
+        Some((
+            size,
+            Some((info.file_index(), info.volume_serial_number())),
+            (
+                filetime_to_unix_seconds(info.last_write_time().unwrap()),
+                filetime_to_unix_seconds(info.last_access_time().unwrap()),
+                filetime_to_unix_seconds(info.creation_time().unwrap()),
+            ),
+        ))
     }
 
     let path = path.as_ref();
@@ -212,8 +205,8 @@ pub fn get_metadata<P: AsRef<Path>>(
 
 /// Extract the data tuple from an already-fetched `Metadata` on Windows.
 /// Returns `None` when the file needs the expensive (handle-open) path —
-/// the caller must fall back. Directories and normal files always return
-/// `Some` (that's the cheap branch the current code already takes).
+/// the caller must fall back. Directories and ordinary files use the cheap
+/// path unless their size semantics require opening the file.
 #[cfg(target_family = "windows")]
 pub fn tuple_from_metadata(
     md: &std::fs::Metadata,
@@ -227,11 +220,15 @@ pub fn tuple_from_metadata(
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x00000200;
+    const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x00000800;
+    const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x00004000;
     const FILE_ATTRIBUTE_PINNED: u32 = 0x00080000;
     const FILE_ATTRIBUTE_UNPINNED: u32 = 0x00100000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x00040000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x00400000;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x00001000;
+    const NON_TRIVIAL_DISK_SIZE: u32 =
+        FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED;
     // normally FILE_ATTRIBUTE_SPARSE_FILE would be enough, however Windows sometimes likes to mask it out. see: https://stackoverflow.com/q/54560454
     const IS_PROBABLY_ONEDRIVE: u32 = FILE_ATTRIBUTE_SPARSE_FILE
         | FILE_ATTRIBUTE_PINNED
@@ -241,10 +238,13 @@ pub fn tuple_from_metadata(
         | FILE_ATTRIBUTE_OFFLINE;
     let attr_filtered = md.file_attributes()
         & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM);
+    let is_probably_onedrive = attr_filtered & IS_PROBABLY_ONEDRIVE != 0;
+    let has_non_trivial_disk_size = attr_filtered & NON_TRIVIAL_DISK_SIZE != 0;
     if ((attr_filtered & FILE_ATTRIBUTE_ARCHIVE) != 0
         || (attr_filtered & FILE_ATTRIBUTE_DIRECTORY) != 0
         || md.file_attributes() == FILE_ATTRIBUTE_NORMAL)
-        && !((attr_filtered & IS_PROBABLY_ONEDRIVE != 0) && use_apparent_size)
+        && !(is_probably_onedrive && use_apparent_size)
+        && !(has_non_trivial_disk_size && !use_apparent_size)
     {
         Some((
             md.len(),
@@ -517,4 +517,44 @@ fn get_extents(path: &Path) -> Box<[(u64, u64)]> {
         offset += contig;
     }
     extents.into_boxed_slice()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::get_metadata;
+    use filesize::PathExt;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn windows_sparse_file_metadata_preserves_apparent_and_disk_size_semantics() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sparse.bin");
+        fs::write(&path, b"x").unwrap();
+
+        let output = Command::new("fsutil")
+            .arg("sparse")
+            .arg("setflag")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "failed to mark test file sparse: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(1024 * 1024).unwrap();
+        drop(file);
+
+        let logical_size = fs::metadata(&path).unwrap().len();
+        let allocated_size = path.size_on_disk().unwrap();
+        assert_ne!(logical_size, allocated_size);
+
+        let apparent = get_metadata(&path, true, false).unwrap();
+        let disk = get_metadata(&path, false, false).unwrap();
+        assert_eq!(apparent.0, logical_size);
+        assert_eq!(disk.0, allocated_size);
+    }
 }
